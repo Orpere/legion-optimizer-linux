@@ -11,19 +11,19 @@
 
 set -u
 
-SCRIPT_VERSION="2.0.0"
+SCRIPT_VERSION="2.1.0"
 SCRIPT_NAME="$(basename "$0")"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 # Directories for state management and backups
-STATE_DIR="/var/lib/system-optimizer"
-BACKUP_DIR="/var/backups/system-optimizer"
-LOG_FILE="/var/log/system-optimizer.log"
+STATE_DIR="${SYSTEM_OPTIMIZER_STATE_DIR:-/var/lib/system-optimizer}"
+BACKUP_DIR="${SYSTEM_OPTIMIZER_BACKUP_DIR:-/var/backups/system-optimizer}"
+LOG_FILE="${SYSTEM_OPTIMIZER_LOG_FILE:-/var/log/system-optimizer.log}"
 
 # Config file paths
-NM_WIFI_CONF="/etc/NetworkManager/conf.d/99-wifi-powersave.conf"
-NVIDIA_PM_CONF="/etc/modprobe.d/99-nvidia-runtime-pm.conf"
-GRUB_FILE="/etc/default/grub"
+NM_WIFI_CONF="${SYSTEM_OPTIMIZER_NM_WIFI_CONF:-/etc/NetworkManager/conf.d/99-wifi-powersave.conf}"
+NVIDIA_PM_CONF="${SYSTEM_OPTIMIZER_NVIDIA_PM_CONF:-/etc/modprobe.d/99-nvidia-runtime-pm.conf}"
+GRUB_FILE="${SYSTEM_OPTIMIZER_GRUB_FILE:-/etc/default/grub}"
 
 # Color codes for output
 RED='\033[0;31m'
@@ -59,6 +59,11 @@ print_error() {
 print_info() {
   echo -e "${YELLOW}[•]${NC} $1"
   log "INFO: $1"
+}
+
+announce_selection() {
+  echo -e "${GREEN}Selected:${NC} ${BLUE}$1${NC}"
+  log "MENU_SELECTION: $1"
 }
 
 print_help() {
@@ -349,6 +354,11 @@ fix_ubuntu_desktop_environment() {
 }
 
 require_root() {
+  if [[ "${SYSTEM_OPTIMIZER_ALLOW_NON_ROOT:-0}" == "1" ]]; then
+    print_info "Non-root mode enabled for testing"
+    return 0
+  fi
+
   if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
     print_error "This script requires root/sudo privileges"
     echo "Usage: sudo $SCRIPT_NAME"
@@ -586,6 +596,10 @@ save_backup() {
 }
 
 press_enter_continue() {
+  if [[ "${SYSTEM_OPTIMIZER_NO_PAUSE:-0}" == "1" ]]; then
+    return 0
+  fi
+
   if [[ -t 0 ]]; then
     read -r -p "Press Enter to continue..." || true
   else
@@ -649,6 +663,415 @@ install_nvidia_drivers() {
   pause_menu
 }
 
+install_python_env_tools() {
+  print_header "Install Python pip + virtualenvwrapper (zsh)"
+
+  local py_deps=(python3 python3-pip python3-venv)
+  if ! check_and_install_deps py_deps; then
+    print_error "Failed to install required Python dependencies"
+    pause_menu
+    return 1
+  fi
+
+  if ! python3 -m pip --version >/dev/null 2>&1; then
+    python3 -m ensurepip --upgrade >/dev/null 2>&1 || true
+  fi
+
+  if python3 -m pip --version >/dev/null 2>&1; then
+    if python3 -m pip install --upgrade --break-system-packages pip setuptools wheel virtualenv virtualenvwrapper >/dev/null 2>&1 \
+      || python3 -m pip install --upgrade pip setuptools wheel virtualenv virtualenvwrapper >/dev/null 2>&1; then
+      print_success "Updated pip and installed virtualenv + virtualenvwrapper"
+    else
+      print_info "pip upgrade/install failed; trying apt fallback for virtualenvwrapper"
+      if apt-get install -y virtualenvwrapper >/dev/null 2>&1 \
+        || apt-get install -y python3-virtualenvwrapper >/dev/null 2>&1; then
+        print_success "Installed virtualenvwrapper via apt fallback"
+      else
+        print_error "Apt fallback failed: could not install virtualenvwrapper"
+      fi
+    fi
+  else
+    print_info "pip is unavailable after bootstrap; trying apt fallback for virtualenvwrapper"
+    if apt-get install -y virtualenvwrapper >/dev/null 2>&1 \
+      || apt-get install -y python3-virtualenvwrapper >/dev/null 2>&1; then
+      print_success "Installed virtualenvwrapper via apt fallback"
+    else
+      print_error "Apt fallback failed: could not install virtualenvwrapper"
+    fi
+  fi
+
+  local target_user="${SUDO_USER:-${USER:-root}}"
+  local target_home=""
+  target_home="$(getent passwd "$target_user" 2>/dev/null | cut -d: -f6)"
+  [[ -z "$target_home" ]] && target_home="$HOME"
+
+  local zshrc_file="$target_home/.zshrc"
+  local venv_python=""
+  venv_python="$(command -v python3 2>/dev/null || echo /usr/bin/python3)"
+
+  touch "$zshrc_file"
+
+  local block_start="# >>> system-optimizer virtualenvwrapper >>>"
+  local block_end="# <<< system-optimizer virtualenvwrapper <<<"
+  if grep -Fq "$block_start" "$zshrc_file" 2>/dev/null; then
+    print_info "virtualenvwrapper config already present in $zshrc_file"
+  else
+    cat >> "$zshrc_file" <<EOF
+
+$block_start
+export WORKON_HOME="\$HOME/.virtualenvs"
+export VIRTUALENVWRAPPER_PYTHON="$venv_python"
+if [ -f /usr/local/bin/virtualenvwrapper.sh ]; then
+  source /usr/local/bin/virtualenvwrapper.sh
+elif [ -f /usr/bin/virtualenvwrapper.sh ]; then
+  source /usr/bin/virtualenvwrapper.sh
+elif [ -f /usr/share/virtualenvwrapper/virtualenvwrapper.sh ]; then
+  source /usr/share/virtualenvwrapper/virtualenvwrapper.sh
+fi
+$block_end
+EOF
+    print_success "Configured virtualenvwrapper in $zshrc_file"
+  fi
+
+  mkdir -p "$target_home/.virtualenvs"
+  if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    chown -R "$target_user":"$target_user" "$target_home/.virtualenvs" "$zshrc_file" 2>/dev/null || true
+  fi
+
+  print_info "zsh detected workflow: run 'source ~/.zshrc' or open a new terminal"
+  print_info "Then create envs with: mkvirtualenv myenv"
+  log "Python pip + virtualenvwrapper installation completed for user $target_user"
+  pause_menu
+}
+
+install_go_toolchain() {
+  print_header "Install Latest Go Toolchain (zsh)"
+
+  local go_deps=(curl wget tar ca-certificates)
+  if ! check_and_install_deps go_deps; then
+    print_error "Failed to install required Go dependencies"
+    pause_menu
+    return 1
+  fi
+
+  local go_arch=""
+  case "$(uname -m)" in
+    x86_64) go_arch="amd64" ;;
+    aarch64|arm64) go_arch="arm64" ;;
+    *)
+      print_error "Unsupported architecture for automatic Go install: $(uname -m)"
+      pause_menu
+      return 1
+      ;;
+  esac
+
+  local go_version=""
+  if has_cmd curl; then
+    go_version="$(curl -fsSL https://go.dev/VERSION?m=text 2>/dev/null | head -n1)"
+  elif has_cmd wget; then
+    go_version="$(wget -qO- https://go.dev/VERSION?m=text 2>/dev/null | head -n1)"
+  fi
+
+  if [[ ! "$go_version" =~ ^go[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+    print_error "Could not determine latest Go version"
+    pause_menu
+    return 1
+  fi
+
+  local tarball="${go_version}.linux-${go_arch}.tar.gz"
+  local go_url="https://go.dev/dl/${tarball}"
+  local go_tmp="/tmp/${tarball}"
+
+  print_info "Downloading ${tarball}..."
+  if has_cmd curl; then
+    curl -fsSL "$go_url" -o "$go_tmp"
+  else
+    wget -qO "$go_tmp" "$go_url"
+  fi
+
+  if [[ ! -s "$go_tmp" ]]; then
+    print_error "Go download failed: $go_url"
+    pause_menu
+    return 1
+  fi
+
+  rm -rf /usr/local/go
+  if ! tar -C /usr/local -xzf "$go_tmp"; then
+    print_error "Failed to extract Go archive"
+    pause_menu
+    return 1
+  fi
+
+  ln -sf /usr/local/go/bin/go /usr/local/bin/go
+  ln -sf /usr/local/go/bin/gofmt /usr/local/bin/gofmt
+
+  local target_user="${SUDO_USER:-${USER:-root}}"
+  local target_home=""
+  target_home="$(getent passwd "$target_user" 2>/dev/null | cut -d: -f6)"
+  [[ -z "$target_home" ]] && target_home="$HOME"
+
+  local zshrc_file="$target_home/.zshrc"
+  touch "$zshrc_file"
+
+  local block_start="# >>> system-optimizer golang >>>"
+  local block_end="# <<< system-optimizer golang <<<"
+  if grep -Fq "$block_start" "$zshrc_file" 2>/dev/null; then
+    print_info "Go zsh config already present in $zshrc_file"
+  else
+    cat >> "$zshrc_file" <<'EOF'
+
+# >>> system-optimizer golang >>>
+export GOROOT="/usr/local/go"
+export GOPATH="$HOME/go"
+if [[ ":$PATH:" != *":$GOROOT/bin:"* ]]; then
+  export PATH="$GOROOT/bin:$PATH"
+fi
+if [[ ":$PATH:" != *":$GOPATH/bin:"* ]]; then
+  export PATH="$PATH:$GOPATH/bin"
+fi
+# <<< system-optimizer golang <<<
+EOF
+    print_success "Configured Go environment in $zshrc_file"
+  fi
+
+  mkdir -p "$target_home/go/bin" "$target_home/go/pkg" "$target_home/go/src"
+  if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    chown -R "$target_user":"$target_user" "$target_home/go" "$zshrc_file" 2>/dev/null || true
+  fi
+
+  print_success "Installed ${go_version} (${go_arch})"
+  print_info "zsh workflow: run 'source ~/.zshrc' or open a new terminal"
+  print_info "Validate with: go version"
+  log "Go toolchain installation completed for user $target_user"
+  pause_menu
+}
+
+install_rust_toolchain() {
+  print_header "Install Latest Rust Toolchain (zsh)"
+
+  local rust_deps=(curl ca-certificates build-essential)
+  if ! check_and_install_deps rust_deps; then
+    print_error "Failed to install required Rust dependencies"
+    pause_menu
+    return 1
+  fi
+
+  local target_user="${SUDO_USER:-${USER:-root}}"
+  local target_home=""
+  target_home="$(getent passwd "$target_user" 2>/dev/null | cut -d: -f6)"
+  [[ -z "$target_home" ]] && target_home="$HOME"
+
+  local install_cmd='curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile default --default-toolchain stable'
+  if has_cmd sudo && [[ "$target_user" != "root" ]]; then
+    if ! sudo -u "$target_user" -H bash -lc "$install_cmd"; then
+      print_error "Rust installation failed for user $target_user"
+      pause_menu
+      return 1
+    fi
+  else
+    if ! bash -lc "$install_cmd"; then
+      print_error "Rust installation failed"
+      pause_menu
+      return 1
+    fi
+  fi
+
+  local zshrc_file="$target_home/.zshrc"
+  touch "$zshrc_file"
+
+  local block_start="# >>> system-optimizer rustup >>>"
+  local block_end="# <<< system-optimizer rustup <<<"
+  if grep -Fq "$block_start" "$zshrc_file" 2>/dev/null; then
+    print_info "Rust zsh config already present in $zshrc_file"
+  else
+    cat >> "$zshrc_file" <<'EOF'
+
+# >>> system-optimizer rustup >>>
+if [ -f "$HOME/.cargo/env" ]; then
+  source "$HOME/.cargo/env"
+fi
+# <<< system-optimizer rustup <<<
+EOF
+    print_success "Configured Rust environment in $zshrc_file"
+  fi
+
+  if has_cmd sudo && [[ "$target_user" != "root" ]]; then
+    sudo -u "$target_user" -H bash -lc 'source "$HOME/.cargo/env" 2>/dev/null || true; rustup update stable >/dev/null 2>&1 || true'
+  else
+    bash -lc 'source "$HOME/.cargo/env" 2>/dev/null || true; rustup update stable >/dev/null 2>&1 || true'
+  fi
+
+  if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    chown "$target_user":"$target_user" "$zshrc_file" 2>/dev/null || true
+  fi
+
+  print_success "Rust toolchain installed/updated for $target_user"
+  print_info "zsh workflow: run 'source ~/.zshrc' or open a new terminal"
+  print_info "Validate with: rustc --version && cargo --version"
+  log "Rust toolchain installation completed for user $target_user"
+  pause_menu
+}
+
+install_nodejs_nvm_toolchain() {
+  print_header "Install Latest NVM + Node.js + npm (zsh)"
+
+  local node_deps=(curl ca-certificates build-essential)
+  if ! check_and_install_deps node_deps; then
+    print_error "Failed to install required Node.js dependencies"
+    pause_menu
+    return 1
+  fi
+
+  local target_user="${SUDO_USER:-${USER:-root}}"
+  local target_home=""
+  target_home="$(getent passwd "$target_user" 2>/dev/null | cut -d: -f6)"
+  [[ -z "$target_home" ]] && target_home="$HOME"
+
+  local nvm_install_cmd='curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/master/install.sh | bash'
+  if has_cmd sudo && [[ "$target_user" != "root" ]]; then
+    if ! sudo -u "$target_user" -H bash -lc "$nvm_install_cmd"; then
+      print_error "NVM installation failed for user $target_user"
+      pause_menu
+      return 1
+    fi
+  else
+    if ! bash -lc "$nvm_install_cmd"; then
+      print_error "NVM installation failed"
+      pause_menu
+      return 1
+    fi
+  fi
+
+  local zshrc_file="$target_home/.zshrc"
+  touch "$zshrc_file"
+
+  local block_start="# >>> system-optimizer nvm >>>"
+  local block_end="# <<< system-optimizer nvm <<<"
+  if grep -Fq "$block_start" "$zshrc_file" 2>/dev/null; then
+    print_info "NVM zsh config already present in $zshrc_file"
+  else
+    cat >> "$zshrc_file" <<'EOF'
+
+# >>> system-optimizer nvm >>>
+export NVM_DIR="$HOME/.nvm"
+[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
+[ -s "$NVM_DIR/bash_completion" ] && . "$NVM_DIR/bash_completion"
+# <<< system-optimizer nvm <<<
+EOF
+    print_success "Configured NVM environment in $zshrc_file"
+  fi
+
+  local node_cmd='export NVM_DIR="$HOME/.nvm"; [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"; nvm install node; nvm alias default node; nvm use default; npm install -g npm@latest'
+  if has_cmd sudo && [[ "$target_user" != "root" ]]; then
+    if ! sudo -u "$target_user" -H bash -lc "$node_cmd"; then
+      print_error "Node.js/npm installation failed for user $target_user"
+      pause_menu
+      return 1
+    fi
+  else
+    if ! bash -lc "$node_cmd"; then
+      print_error "Node.js/npm installation failed"
+      pause_menu
+      return 1
+    fi
+  fi
+
+  if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    chown "$target_user":"$target_user" "$zshrc_file" 2>/dev/null || true
+  fi
+
+  print_success "Installed latest NVM, Node.js, and npm for $target_user"
+  print_info "zsh workflow: run 'source ~/.zshrc' or open a new terminal"
+  print_info "Validate with: node -v && npm -v && nvm --version"
+  log "NVM/Node.js/npm installation completed for user $target_user"
+  pause_menu
+}
+
+install_oh_my_zsh_colorls() {
+  print_header "Install Oh My Zsh + colorls (zsh)"
+
+  local shell_deps=(zsh git curl wget ruby-full ruby-dev build-essential fonts-powerline)
+  if ! check_and_install_deps shell_deps; then
+    print_error "Failed to install required Oh My Zsh/colorls dependencies"
+    pause_menu
+    return 1
+  fi
+
+  local target_user="${SUDO_USER:-${USER:-root}}"
+  local target_home=""
+  target_home="$(getent passwd "$target_user" 2>/dev/null | cut -d: -f6)"
+  [[ -z "$target_home" ]] && target_home="$HOME"
+
+  if [[ ! -d "$target_home/.oh-my-zsh" ]]; then
+    local omz_install_cmd='export RUNZSH=no CHSH=no KEEP_ZSHRC=yes; sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)" "" --unattended'
+    if has_cmd sudo && [[ "$target_user" != "root" ]]; then
+      if ! sudo -u "$target_user" -H bash -lc "$omz_install_cmd"; then
+        print_error "Oh My Zsh installation failed for user $target_user"
+        pause_menu
+        return 1
+      fi
+    else
+      if ! bash -lc "$omz_install_cmd"; then
+        print_error "Oh My Zsh installation failed"
+        pause_menu
+        return 1
+      fi
+    fi
+    print_success "Installed Oh My Zsh for user $target_user"
+  else
+    print_info "Oh My Zsh already installed at $target_home/.oh-my-zsh"
+  fi
+
+  local colorls_install_cmd='export PATH="$(ruby -r rubygems -e "print Gem.user_dir")/bin:$PATH"; gem list -i colorls >/dev/null 2>&1 || gem install --user-install colorls'
+  if has_cmd sudo && [[ "$target_user" != "root" ]]; then
+    if ! sudo -u "$target_user" -H bash -lc "$colorls_install_cmd"; then
+      print_error "colorls gem installation failed for user $target_user"
+      pause_menu
+      return 1
+    fi
+  else
+    if ! bash -lc "$colorls_install_cmd"; then
+      print_error "colorls gem installation failed"
+      pause_menu
+      return 1
+    fi
+  fi
+
+  local zshrc_file="$target_home/.zshrc"
+  touch "$zshrc_file"
+
+  local block_start="# >>> system-optimizer oh-my-zsh-colorls >>>"
+  local block_end="# <<< system-optimizer oh-my-zsh-colorls <<<"
+  if grep -Fq "$block_start" "$zshrc_file" 2>/dev/null; then
+    print_info "Oh My Zsh/colorls config already present in $zshrc_file"
+  else
+    cat >> "$zshrc_file" <<'EOF'
+
+# >>> system-optimizer oh-my-zsh-colorls >>>
+if command -v ruby >/dev/null 2>&1; then
+  export PATH="$(ruby -r rubygems -e 'print Gem.user_dir')/bin:$PATH"
+fi
+if command -v colorls >/dev/null 2>&1; then
+  alias ls='colorls --group-directories-first'
+  alias ll='colorls -lA --group-directories-first'
+  alias la='colorls -a --group-directories-first'
+fi
+# <<< system-optimizer oh-my-zsh-colorls <<<
+EOF
+    print_success "Configured colorls aliases in $zshrc_file"
+  fi
+
+  if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    chown "$target_user":"$target_user" "$zshrc_file" 2>/dev/null || true
+  fi
+
+  print_success "Installed Oh My Zsh + colorls dependencies for $target_user"
+  print_info "zsh workflow: run 'source ~/.zshrc' or open a new terminal"
+  print_info "Validate with: zsh --version && colorls --version"
+  log "Oh My Zsh + colorls installation completed for user $target_user"
+  pause_menu
+}
+
 install_legion_linux() {
   print_header "Install Lenovo Legion Linux Kernel Module"
   
@@ -678,6 +1101,16 @@ install_legion_linux() {
   print_info "Building and installing DKMS module..."
   if make dkms; then
     print_success "Lenovo Legion Linux kernel module installed"
+    print_info "Loading legion_acpi kernel module..."
+    if modprobe legion_acpi 2>/dev/null; then
+      if lsmod 2>/dev/null | grep -q "^legion_acpi"; then
+        print_success "legion_acpi module loaded"
+      else
+        print_error "legion_acpi did not appear in lsmod after modprobe"
+      fi
+    else
+      print_error "Could not load legion_acpi module immediately (reboot may be required)"
+    fi
     print_info "Installing legion_gui Python package..."
     # Bootstrap pip if not available
     if ! python3 -m pip --version >/dev/null 2>&1; then
@@ -1271,6 +1704,136 @@ show_status() {
     echo "✗ NVIDIA driver not loaded"
   fi
 
+  echo -e "\n${BLUE}=== Accelerator Diagnostics ===${NC}"
+  printf "%-12s | %-20s | %-7s | %s\n" "Component" "Check" "Result" "Details"
+  printf "%-12s-+-%-20s-+-%-7s-+-%s\n" "------------" "--------------------" "-------" "------------------------------"
+
+  local nvidia_detected="No"
+  local nvidia_test_result="SKIP"
+  local nvidia_test_details="nvidia-smi unavailable"
+  local driver_name="None"
+  local driver_type="N/A"
+  local driver_version="Unknown"
+  local gpu_specs_row="$gpu_summary"
+  local npu_specs_row="Not detected"
+
+  if has_cmd lspci && lspci 2>/dev/null | grep -qi NVIDIA; then
+    nvidia_detected="Yes"
+  fi
+
+  if has_cmd nvidia-smi; then
+    if nvidia-smi -L >/dev/null 2>&1; then
+      nvidia_test_result="PASS"
+      nvidia_test_details="nvidia-smi responds"
+      if nvidia-smi --query-gpu=name,memory.total --format=csv,noheader >/dev/null 2>&1; then
+        gpu_specs_row="$(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null | paste -sd '; ' -)"
+      fi
+    else
+      nvidia_test_result="FAIL"
+      nvidia_test_details="nvidia-smi present but GPU query failed"
+    fi
+  fi
+
+  if lsmod 2>/dev/null | grep -q "^nvidia"; then
+    driver_name="nvidia"
+    driver_type="Third-party"
+    if [[ -r "/sys/module/nvidia/version" ]]; then
+      driver_version="$(tr -d '\n' < /sys/module/nvidia/version)"
+    elif has_cmd modinfo; then
+      driver_version="$(modinfo -F version nvidia 2>/dev/null || echo "Unknown")"
+    fi
+  elif lsmod 2>/dev/null | grep -q "^nouveau"; then
+    driver_name="nouveau"
+    driver_type="Open-source"
+    if [[ -r "/sys/module/nouveau/version" ]]; then
+      driver_version="$(tr -d '\n' < /sys/module/nouveau/version)"
+    elif has_cmd modinfo; then
+      driver_version="$(modinfo -F version nouveau 2>/dev/null || echo "Unknown")"
+    fi
+  elif [[ "$nvidia_detected" == "Yes" ]]; then
+    driver_name="not loaded"
+    driver_type="Unknown"
+    driver_version="N/A"
+  fi
+
+  if has_cmd lspci; then
+    local detected_npu=""
+    detected_npu="$(lspci 2>/dev/null | grep -Ei 'processing accelerators|neural|npu|xdna' | sed 's/^.*: //' | paste -sd '; ' -)"
+    if [[ -n "$detected_npu" ]]; then
+      npu_specs_row="$detected_npu"
+    fi
+  fi
+
+  if lsmod 2>/dev/null | grep -q "^amdxdna"; then
+    local amdxdna_version=""
+    if [[ -r "/sys/module/amdxdna/version" ]]; then
+      amdxdna_version="$(tr -d '\n' < /sys/module/amdxdna/version)"
+    fi
+
+    if [[ "$npu_specs_row" == "Not detected" ]]; then
+      if [[ -n "$amdxdna_version" ]]; then
+        npu_specs_row="amdxdna module loaded (v$amdxdna_version)"
+      else
+        npu_specs_row="amdxdna module loaded"
+      fi
+    else
+      if [[ -n "$amdxdna_version" ]]; then
+        npu_specs_row="$npu_specs_row (amdxdna v$amdxdna_version)"
+      else
+        npu_specs_row="$npu_specs_row (amdxdna loaded)"
+      fi
+    fi
+  fi
+
+  printf "%-12s | %-20s | %-7s | %s\n" "NVIDIA" "GPU detected" "$([[ "$nvidia_detected" == "Yes" ]] && echo "PASS" || echo "FAIL")" "$nvidia_detected"
+  printf "%-12s | %-20s | %-7s | %s\n" "NVIDIA" "Driver test" "$nvidia_test_result" "$nvidia_test_details"
+  printf "%-12s | %-20s | %-7s | %s\n" "NVIDIA" "Active driver" "INFO" "$driver_name ($driver_type, v$driver_version)"
+  printf "%-12s | %-20s | %-7s | %s\n" "GPU" "Specs" "INFO" "$gpu_specs_row"
+  printf "%-12s | %-20s | %-7s | %s\n" "NPU" "Specs" "INFO" "$npu_specs_row"
+
+  echo -e "\n${BLUE}=== Software & Config Inventory ===${NC}"
+  echo "Legend: Installed/Present/Loaded=OK | Missing=Not found | Broken=Detected but not working"
+  printf "%-12s | %-22s | %-9s | %s\n" "Category" "Software/Config" "Status" "Details"
+  printf "%-12s-+-%-22s-+-%-9s-+-%s\n" "------------" "----------------------" "---------" "------------------------------"
+
+  local target_user="${SUDO_USER:-${USER:-root}}"
+  local target_home=""
+  target_home="$(getent passwd "$target_user" 2>/dev/null | cut -d: -f6)"
+  [[ -z "$target_home" ]] && target_home="$HOME"
+  local zshrc_file="$target_home/.zshrc"
+
+  printf "%-12s | %-22s | %-9s | %s\n" "NVIDIA" "nvidia-smi" "$([[ "$nvidia_test_result" == "PASS" ]] && echo "Installed" || ([[ "$nvidia_test_result" == "FAIL" ]] && echo "Broken" || echo "Missing"))" "$nvidia_test_details"
+  printf "%-12s | %-22s | %-9s | %s\n" "NVIDIA" "Runtime PM config" "$([[ -f "$NVIDIA_PM_CONF" ]] && echo "Present" || echo "Missing")" "$NVIDIA_PM_CONF"
+  printf "%-12s | %-22s | %-9s | %s\n" "System" "GRUB power params" "$(grep -q "amd_pstate=active" "$GRUB_FILE" 2>/dev/null && echo "Present" || echo "Missing")" "$GRUB_FILE"
+  printf "%-12s | %-22s | %-9s | %s\n" "Legion" "legion_acpi module" "$(lsmod 2>/dev/null | grep -q "^legion_acpi" && echo "Loaded" || echo "Missing")" "Kernel module status"
+  printf "%-12s | %-22s | %-9s | %s\n" "XDNA" "amdxdna module" "$(lsmod 2>/dev/null | grep -q "^amdxdna" && echo "Loaded" || echo "Missing")" "$npu_specs_row"
+  printf "%-12s | %-22s | %-9s | %s\n" "XDNA" "xrt-smi" "$(has_cmd xrt-smi && echo "Installed" || echo "Missing")" "$(has_cmd xrt-smi && xrt-smi --version 2>/dev/null | head -n1 || echo "/opt/xilinx/xrt/setup.sh may be required")"
+  printf "%-12s | %-22s | %-9s | %s\n" "XDNA" "memlock config" "$([[ -f "/etc/security/limits.d/99-amdxdna.conf" ]] && echo "Present" || echo "Missing")" "/etc/security/limits.d/99-amdxdna.conf"
+
+  printf "%-12s | %-22s | %-9s | %s\n" "Python" "python3" "$(has_cmd python3 && echo "Installed" || echo "Missing")" "$(has_cmd python3 && python3 --version 2>/dev/null || echo "")"
+  printf "%-12s | %-22s | %-9s | %s\n" "Python" "pip" "$(python3 -m pip --version >/dev/null 2>&1 && echo "Installed" || echo "Missing")" "$(python3 -m pip --version 2>/dev/null || echo "")"
+  local venvwrapper_installed="Missing"
+  if python3 -m pip show virtualenvwrapper >/dev/null 2>&1 \
+    || [[ -f "/usr/local/bin/virtualenvwrapper.sh" ]] \
+    || [[ -f "/usr/bin/virtualenvwrapper.sh" ]] \
+    || [[ -f "/usr/share/virtualenvwrapper/virtualenvwrapper.sh" ]]; then
+    venvwrapper_installed="Installed"
+  fi
+  printf "%-12s | %-22s | %-9s | %s\n" "Python" "virtualenvwrapper" "$venvwrapper_installed" "zsh block: system-optimizer virtualenvwrapper"
+
+  printf "%-12s | %-22s | %-9s | %s\n" "Go" "go" "$(has_cmd go && echo "Installed" || echo "Missing")" "$(has_cmd go && go version 2>/dev/null || echo "")"
+  printf "%-12s | %-22s | %-9s | %s\n" "Go" "zsh config" "$(grep -Fq "# >>> system-optimizer golang >>>" "$zshrc_file" 2>/dev/null && echo "Present" || echo "Missing")" "$zshrc_file"
+
+  printf "%-12s | %-22s | %-9s | %s\n" "Rust" "rustc/cargo" "$(has_cmd rustc && has_cmd cargo && echo "Installed" || echo "Missing")" "$(has_cmd rustc && rustc --version 2>/dev/null || echo "")"
+  printf "%-12s | %-22s | %-9s | %s\n" "Rust" "zsh config" "$(grep -Fq "# >>> system-optimizer rustup >>>" "$zshrc_file" 2>/dev/null && echo "Present" || echo "Missing")" "$zshrc_file"
+
+  printf "%-12s | %-22s | %-9s | %s\n" "Node.js" "node/npm" "$(has_cmd node && has_cmd npm && echo "Installed" || echo "Missing")" "$(has_cmd node && node -v 2>/dev/null || echo "") $(has_cmd npm && npm -v 2>/dev/null || echo "")"
+  printf "%-12s | %-22s | %-9s | %s\n" "Node.js" "nvm" "$([[ -s "$target_home/.nvm/nvm.sh" ]] && echo "Installed" || echo "Missing")" "$target_home/.nvm"
+  printf "%-12s | %-22s | %-9s | %s\n" "Node.js" "zsh config" "$(grep -Fq "# >>> system-optimizer nvm >>>" "$zshrc_file" 2>/dev/null && echo "Present" || echo "Missing")" "$zshrc_file"
+  printf "%-12s | %-22s | %-9s | %s\n" "Shell" "oh-my-zsh" "$([[ -d "$target_home/.oh-my-zsh" ]] && echo "Installed" || echo "Missing")" "$target_home/.oh-my-zsh"
+  printf "%-12s | %-22s | %-9s | %s\n" "Shell" "colorls" "$(has_cmd colorls && echo "Installed" || echo "Missing")" "$(has_cmd colorls && colorls --version 2>/dev/null | head -n1 || echo "Ruby gem")"
+  printf "%-12s | %-22s | %-9s | %s\n" "Shell" "zsh config" "$(grep -Fq "# >>> system-optimizer oh-my-zsh-colorls >>>" "$zshrc_file" 2>/dev/null && echo "Present" || echo "Missing")" "$zshrc_file"
+
   echo -e "\n${BLUE}=== Modules ===${NC}"
   lsmod 2>/dev/null | grep -E "amdxdna|legion_acpi" | head -5 || echo "No Legion/XDNA modules detected"
 
@@ -1295,10 +1858,14 @@ revert_changes() {
   print_header "Revert Persistent Changes"
   
   echo -e "${YELLOW}This will revert all persistent configurations created by this script.${NC}"
-  local confirm=""
-  if ! read -r -p "Are you sure you want to continue? (yes/no): " confirm; then
-    print_error "Unable to read confirmation input"
-    return 1
+  local confirm="${SYSTEM_OPTIMIZER_REVERT_CONFIRM:-}"
+  if [[ -z "$confirm" ]]; then
+    if ! read -r -p "Are you sure you want to continue? (yes/no): " confirm; then
+      print_error "Unable to read confirmation input"
+      return 1
+    fi
+  else
+    print_info "Using non-interactive revert confirmation from SYSTEM_OPTIMIZER_REVERT_CONFIRM"
   fi
   
   if [[ "$confirm" != "yes" ]]; then
@@ -1320,6 +1887,18 @@ revert_changes() {
   else
     rm -f "$NVIDIA_PM_CONF"
     print_success "Removed: NVIDIA PM config"
+  fi
+
+  if [[ -f "$BACKUP_DIR/grub.bak" ]]; then
+    cp -a "$BACKUP_DIR/grub.bak" "$GRUB_FILE"
+    print_success "Restored: GRUB kernel parameters"
+  elif [[ -f "$GRUB_FILE" ]]; then
+    sed -i 's/ amd_pstate=active//g; s/ nvidia_drm.modeset=1//g; s/ nvidia.NVreg_PreserveVideoMemoryAllocations=1//g; s/ acpi_backlight=native//g' "$GRUB_FILE"
+    print_success "Removed optimizer GRUB kernel parameters"
+  fi
+
+  if has_cmd update-grub; then
+    update-grub 2>/dev/null || true
   fi
 
   if has_cmd update-initramfs; then
@@ -1345,27 +1924,37 @@ setup_menu() {
     clear
     print_header "SETUP & INSTALLATION"
     echo ""
-    echo "Configure drivers, kernel modules, and system optimizations."
-    echo "Recommended order: 1 → 2 → 3 → 4 → 5"
+    echo "Configure drivers, kernel modules, and development toolchains."
+    echo "Recommended order: 1 → 2 → 3 → 4 (optional: 5, 6, 7, 8, 9)"
     echo ""
     echo "1. Install Latest NVIDIA Proprietary Drivers"
     echo "2. Apply GRUB Kernel Parameters (AMD P-State, NVIDIA, Brightness)"
     echo "3. Install Lenovo Legion Linux Kernel Module"
     echo "4. Install AMD XDNA (NPU) Driver"
-    echo "5. Back to Main Menu"
+    echo "5. Install Latest Python pip + virtualenvwrapper (zsh)"
+    echo "6. Install Latest Golang Toolchain (zsh)"
+    echo "7. Install Latest Rust Toolchain (zsh)"
+    echo "8. Install Latest NVM + Node.js + npm (zsh)"
+    echo "9. Install Oh My Zsh + colorls (zsh)"
+    echo "10. Back to Main Menu"
     echo ""
     local choice=""
-    if ! read -r -p "Select [1-5]: " choice; then
+    if ! read -r -p "Select [1-10]: " choice; then
       print_error "Input closed; returning to main menu"
       return
     fi
 
     case "$choice" in
-      1) install_nvidia_drivers ;;
-      2) setup_grub_optimizations ;;
-      3) install_legion_linux ;;
-      4) install_amd_xdna ;;
-      5) return ;;
+      1) announce_selection "Install Latest NVIDIA Proprietary Drivers"; install_nvidia_drivers ;;
+      2) announce_selection "Apply GRUB Kernel Parameters"; setup_grub_optimizations ;;
+      3) announce_selection "Install Lenovo Legion Linux Kernel Module"; install_legion_linux ;;
+      4) announce_selection "Install AMD XDNA (NPU) Driver"; install_amd_xdna ;;
+      5) announce_selection "Install Latest Python pip + virtualenvwrapper (zsh)"; install_python_env_tools ;;
+      6) announce_selection "Install Latest Golang Toolchain (zsh)"; install_go_toolchain ;;
+      7) announce_selection "Install Latest Rust Toolchain (zsh)"; install_rust_toolchain ;;
+      8) announce_selection "Install Latest NVM + Node.js + npm (zsh)"; install_nodejs_nvm_toolchain ;;
+      9) announce_selection "Install Oh My Zsh + colorls (zsh)"; install_oh_my_zsh_colorls ;;
+      10) announce_selection "Back to Main Menu"; return ;;
       *) print_error "Invalid choice" && sleep 1 ;;
     esac
   done
@@ -1396,6 +1985,7 @@ battery_menu() {
 
     case "$choice" in
       1)
+        announce_selection "Enable All Power-Saving Tweaks"
         print_header "Applying All Battery Optimizations..."
         set_cpu_governor_powersave
         set_wifi_powersave
@@ -1408,14 +1998,14 @@ battery_menu() {
         log "User applied all battery optimizations"
         pause_menu
         ;;
-      2) set_cpu_governor_powersave && pause_menu ;;
-      3) set_wifi_powersave && pause_menu ;;
-      4) set_usb_autosuspend && pause_menu ;;
-      5) set_pci_runtime_pm && pause_menu ;;
-      6) set_sata_link_pm && pause_menu ;;
-      7) enable_nvidia_runtime_pm && pause_menu ;;
-      8) set_power_profile && pause_menu ;;
-      9) return ;;
+      2) announce_selection "Set CPU Governor to Powersave"; set_cpu_governor_powersave && pause_menu ;;
+      3) announce_selection "Enable Wi-Fi Power Saving"; set_wifi_powersave && pause_menu ;;
+      4) announce_selection "Enable USB Autosuspend"; set_usb_autosuspend && pause_menu ;;
+      5) announce_selection "Enable PCI Runtime Power Management"; set_pci_runtime_pm && pause_menu ;;
+      6) announce_selection "Enable SATA Link Power Management"; set_sata_link_pm && pause_menu ;;
+      7) announce_selection "Enable NVIDIA Runtime Power Management"; enable_nvidia_runtime_pm && pause_menu ;;
+      8) announce_selection "Set Power Profile (Power-Saver mode)"; set_power_profile && pause_menu ;;
+      9) announce_selection "Back to Main Menu"; return ;;
       *) print_error "Invalid choice" && sleep 1 ;;
     esac
   done
@@ -1441,11 +2031,11 @@ desktop_menu() {
     fi
 
     case "$choice" in
-      1) install_ubuntu_desktop_themes_fonts ;;
-      2) fix_desktop_app_dependencies ;;
-      3) fix_ubuntu_desktop_environment ;;
-      4) run_desktop_compatibility_bundle ;;
-      5) return ;;
+      1) announce_selection "Install Ubuntu 26 Desktop Themes & Fonts"; install_ubuntu_desktop_themes_fonts ;;
+      2) announce_selection "Fix Electron/Desktop App Dependencies"; fix_desktop_app_dependencies ;;
+      3) announce_selection "Repair Ubuntu GNOME Desktop"; fix_ubuntu_desktop_environment ;;
+      4) announce_selection "Install Themes/Fonts + Fix Dependencies"; run_desktop_compatibility_bundle ;;
+      5) announce_selection "Back to Main Menu"; return ;;
       *) print_error "Invalid choice" && sleep 1 ;;
     esac
   done
@@ -1455,8 +2045,8 @@ main_menu() {
   while true; do
     clear
     echo -e "${BLUE}╔════════════════════════════════════════════════════╗${NC}"
-    echo -e "${BLUE}║   System Optimizer v${SCRIPT_VERSION}${NC}                        ${BLUE}║${NC}"
-    echo -e "${BLUE}║   Ubuntu Laptop Performance & Battery Life        ${BLUE}║${NC}"
+    echo -e "${BLUE}║   System Optimizer v${SCRIPT_VERSION}${NC} ${BLUE} ║${NC}"
+    echo -e "${BLUE}║   Ubuntu Laptop Performance & Battery Life ${BLUE} ║${NC}"
     echo -e "${BLUE}╚════════════════════════════════════════════════════╝${NC}"
     echo ""
     echo "Choose an option:"
@@ -1477,19 +2067,21 @@ main_menu() {
     fi
 
     case "$choice" in
-      1) setup_menu ;;
-      2) battery_menu ;;
-      3) desktop_menu ;;
-      4) show_status ;;
-      5) show_logs ;;
-      6) revert_changes ;;
+      1) announce_selection "Setup & Installation"; setup_menu ;;
+      2) announce_selection "Battery Optimization"; battery_menu ;;
+      3) announce_selection "Desktop Themes, Fonts & App Compatibility"; desktop_menu ;;
+      4) announce_selection "System Status & Diagnostics"; show_status ;;
+      5) announce_selection "View Activity Logs"; show_logs ;;
+      6) announce_selection "Revert Persistent Changes"; revert_changes ;;
       7)
+        announce_selection "Reboot System"
         echo ""
         echo -e "${YELLOW}System will reboot in 10 seconds...${NC}"
         sleep 10
         reboot
         ;;
       8)
+        announce_selection "Exit"
         echo ""
         print_success "Exiting System Optimizer"
         exit 0
@@ -1551,4 +2143,6 @@ main() {
   esac
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

@@ -1,4 +1,4 @@
-# System Optimizer v2.0
+# System Optimizer v2.1
 
 Professional Ubuntu Laptop Performance & Battery Life Optimization Script
 
@@ -13,11 +13,23 @@ The script uses an interactive menu system, maintains backups of all changes, an
 
 ## Features
 
+### New in v2.1
+- ✓ Complete GRUB revert coverage (restores `/etc/default/grub` backup during `revert`)
+- ✓ Test/CI-safe environment variable overrides for config paths and state locations
+- ✓ Non-interactive revert confirmation support for scripted validation
+- ✓ Optional pause suppression for automated test runs
+- ✓ Automated backup/revert regression test script (`tests/test-backup-and-revert.sh`)
+
 ### Setup & Installation
 - ✓ Automatic NVIDIA proprietary driver detection and installation
 - ✓ Lenovo Legion Linux kernel module (for fan control, battery conservation)
 - ✓ AMD XDNA (NPU) driver installation
 - ✓ GRUB kernel parameter optimization (AMD P-State, NVIDIA DRM, screen brightness)
+- ✓ Python tooling bootstrap (`pip`, `virtualenv`, `virtualenvwrapper`) for zsh
+- ✓ Latest Go toolchain installer (official tarball from go.dev)
+- ✓ Latest Rust toolchain installer via rustup (stable channel)
+- ✓ Latest NVM installer with current Node.js and npm for zsh
+- ✓ Oh My Zsh + colorls shell enhancement installer (with Ruby gem dependencies)
 
 ### Desktop Experience & App Compatibility
 - ✓ Ubuntu 26 desktop themes installation (Yaru, GNOME extras, icon packs)
@@ -114,6 +126,120 @@ sudo system-optimizer logs
 sudo system-optimizer revert
 ```
 
+## Developer Toolchain Setup (zsh)
+
+System Optimizer now includes dedicated setup menu entries for Python, Go, Rust, Node.js, and Oh My Zsh enhancements with zsh environment wiring.
+
+### Included installers
+
+- 🐍 **Python**: Upgrades `pip`, installs `setuptools`, `wheel`, `virtualenv`, `virtualenvwrapper`, and configures `~/.zshrc`
+- 🐹 **Go**: Installs latest stable Go from go.dev into `/usr/local/go`, sets `GOROOT` + `GOPATH` in `~/.zshrc`
+- 🦀 **Rust**: Installs rustup + latest stable toolchain, configures cargo env sourcing in `~/.zshrc`
+- 🟢 **Node.js**: Installs latest `nvm`, latest Node.js, and updates `npm`, then configures `~/.zshrc`
+- 🐚 **Shell**: Installs Oh My Zsh (if missing) and `colorls` (Ruby gem), then configures zsh aliases for enhanced `ls`
+
+### Setup flow diagram
+
+```mermaid
+flowchart TD
+   A[Start: sudo system-optimizer] --> B[Setup & Installation]
+   B --> C1[1-4 Drivers and Kernel Modules]
+   B --> C2[5 Python Toolchain]
+   B --> C3[6 Go Toolchain]
+   B --> C4[7 Rust Toolchain]
+   B --> C5[8 NVM + Node.js + npm]
+   B --> C6[9 Oh My Zsh + colorls]
+   C2 --> D[Write managed zsh config block]
+   C3 --> D
+   C4 --> D
+   C5 --> D
+   C6 --> D
+   D --> E[Open new zsh shell or source ~/.zshrc]
+   E --> F[Validate tools: pip/go/rustc/cargo/node/npm/colorls]
+```
+
+## Software & Configuration Matrix
+
+The diagnostics screen now includes a complete software and configuration inventory table so you can audit installation state in one place.
+
+### Inventory coverage
+
+| Icon | Category | Software / Config | How Installed | Verification | Config Path / Signal |
+|------|----------|-------------------|---------------|--------------|----------------------|
+| 🎮 | NVIDIA | `nvidia-smi` + active driver | Ubuntu driver install (menu option 1) | `nvidia-smi -L` | kernel module `nvidia` / `nouveau` |
+| ⚡ | NVIDIA | Runtime power management | Battery optimization option 7 | file exists | `/etc/modprobe.d/99-nvidia-runtime-pm.conf` |
+| 🧠 | XDNA/NPU | `amdxdna` kernel module | Setup option 4 | `lsmod \| grep amdxdna` | module state + version |
+| 🧪 | XDNA/NPU | `xrt-smi` userspace runtime | Setup option 4 | `xrt-smi --version` | `/opt/xilinx/xrt/setup.sh` |
+| 🔒 | XDNA/NPU | NPU memlock limits | Setup option 4 | file exists | `/etc/security/limits.d/99-amdxdna.conf` |
+| 🐍 | Python | `python3`, `pip`, `virtualenvwrapper` | Setup option 5 | `python3 --version`, `python3 -m pip --version` | zsh marker `system-optimizer virtualenvwrapper` |
+| 🐹 | Go | Go compiler/tooling | Setup option 6 | `go version` | zsh marker `system-optimizer golang` |
+| 🦀 | Rust | `rustc`, `cargo`, rustup | Setup option 7 | `rustc --version`, `cargo --version` | zsh marker `system-optimizer rustup` |
+| 🟢 | Node.js | `nvm`, `node`, `npm` | Setup option 8 | `node -v`, `npm -v`, `nvm --version` | `$HOME/.nvm` + zsh marker `system-optimizer nvm` |
+| 🐚 | Shell | `oh-my-zsh`, `colorls` | Setup option 9 | `zsh --version`, `colorls --version` | `$HOME/.oh-my-zsh` + zsh marker `system-optimizer oh-my-zsh-colorls` |
+| 🛠️ | System | GRUB optimization flags | Setup option 2 | grep flags in GRUB | `/etc/default/grub` |
+| 📶 | System | Wi-Fi powersave profile | Battery option 3 | file exists | `/etc/NetworkManager/conf.d/99-wifi-powersave.conf` |
+
+### Diagnostics relationship diagram
+
+```mermaid
+flowchart LR
+   A[Setup and Battery Menus] --> B[Install Software]
+   A --> C[Write Config Files]
+   B --> D[Status and Diagnostics]
+   C --> D
+   D --> E[Accelerator Diagnostics Table]
+   D --> F[Software and Config Inventory Table]
+   E --> G[Driver and GPU/NPU Specs]
+   F --> H[Toolchain + Config Presence Audit]
+```
+
+## Virtual Machine First Testing (Recommended)
+
+Always validate setup, optimization, backup, and revert behavior in a VM before running on your daily-use laptop.
+
+### Suggested VM profile
+- Ubuntu 24.04+ or Ubuntu 26
+- 4 vCPU, 8 GB RAM, 40 GB disk
+- Snapshot support enabled (take a snapshot before each major test pass)
+
+### VM test sequence
+
+1. Create snapshot: clean OS baseline.
+2. Install and run setup/battery workflows.
+3. Verify backups are generated under `/var/backups/system-optimizer/`.
+4. Run `sudo system-optimizer revert` and confirm all persistent files are restored/removed correctly.
+5. Reboot and verify system state after revert.
+6. Compare against baseline snapshot and repeat after any script change.
+
+### Automated backup/revert validation (safe sandbox)
+
+This repository includes an isolated regression test that does not write to real `/etc`:
+
+```bash
+bash ./tests/test-backup-and-revert.sh
+```
+
+What it validates:
+- backups are created before persistent file changes
+- revert restores original Wi-Fi, NVIDIA PM, and GRUB files when backups exist
+- revert removes generated Wi-Fi/NVIDIA files when backups do not exist
+
+Use this automated test as a fast pre-check, then perform full VM validation for integration behavior.
+
+## Automation Environment Variables
+
+For testing/CI and VM sandboxing, the script now supports these optional overrides:
+
+- `SYSTEM_OPTIMIZER_STATE_DIR`
+- `SYSTEM_OPTIMIZER_BACKUP_DIR`
+- `SYSTEM_OPTIMIZER_LOG_FILE`
+- `SYSTEM_OPTIMIZER_NM_WIFI_CONF`
+- `SYSTEM_OPTIMIZER_NVIDIA_PM_CONF`
+- `SYSTEM_OPTIMIZER_GRUB_FILE`
+- `SYSTEM_OPTIMIZER_ALLOW_NON_ROOT=1` (test mode only)
+- `SYSTEM_OPTIMIZER_REVERT_CONFIRM=yes` (non-interactive revert confirmation)
+- `SYSTEM_OPTIMIZER_NO_PAUSE=1` (skip menu pause prompts)
+
 ## Workflow
 
 ### First-Time Setup
@@ -127,6 +253,11 @@ sudo system-optimizer revert
    - Option 2: Apply GRUB optimizations
    - Option 3: Install Lenovo Legion Linux module
    - Option 4: Install AMD XDNA driver
+   - Option 5: Install Python pip + virtualenvwrapper (zsh)
+   - Option 6: Install latest Go toolchain (zsh)
+   - Option 7: Install latest Rust toolchain (zsh)
+   - Option 8: Install latest NVM + Node.js + npm (zsh)
+   - Option 9: Install Oh My Zsh + colorls (zsh)
 
 2. **Reboot** (Required for kernel/driver changes)
    ```bash
